@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import inspect
 import itertools
+import operator
 import os
 import re
 import stat
@@ -659,6 +660,9 @@ def itergroup(iterable, size):
     StopIteration
 
     """
+    size = operator.index(size)
+    if size < 1:
+        raise ValueError('Group size must be positive')
     group = []
     for item in iterable:
         group.append(item)
@@ -1048,10 +1052,12 @@ def open_archive(filename, mode='rb', use_extension=True):
     elif mode not in ('rb', 'ab', 'wb'):
         raise ValueError('Invalid mode: "{0}"'.format(mode))
 
+    if hasattr(os, 'fspath'):
+        filename = os.fspath(filename)
     if use_extension:
-        # if '.' not in filename, it'll be 1 character long but otherwise
-        # contain the period
-        extension = filename[filename.rfind('.'):][1:]
+        extension = os.path.splitext(filename)[1][1:].lower()
+        if isinstance(extension, bytes):
+            extension = extension.decode('ascii', 'replace')
     else:
         if mode != 'rb':
             raise ValueError('Magic number detection only when reading')
@@ -1095,7 +1101,7 @@ def open_archive(filename, mode='rb', use_extension=True):
                 return process.stdout
     else:
         # assume it's an uncompressed file
-        return open(filename, 'rb')
+        return open(filename, mode)
 
 
 def merge_unique_dicts(*args, **kwargs):
@@ -1574,7 +1580,7 @@ def redirect_func(target, source_module=None, target_module=None,
         target_module = target.__module__
     if target_module and target_module[-1] != '.':
         target_module += '.'
-    if source_module is '.':
+    if source_module == '.':
         source_module = target_module
     elif source_module and source_module[-1] != '.':
         source_module += '.'
@@ -1731,34 +1737,37 @@ def compute_file_hash(filename, sha='sha1', bytes_to_read=None):
     @param filename: filename path
     @type filename: basestring
 
-    @param func: hashing function among the following in hashlib:
+    @param sha: hashing function among the following in hashlib:
         md5(), sha1(), sha224(), sha256(), sha384(), and sha512()
         function name shall be passed as string, e.g. 'sha1'.
-    @type filename: basestring
+    @type sha: basestring
 
     @param bytes_to_read: only the first bytes_to_read will be considered;
         if file size is smaller, the whole file will be considered.
     @type bytes_to_read: None or int
 
     """
-    size = os.path.getsize(filename)
-    if bytes_to_read is None:
-        bytes_to_read = size
-    else:
-        bytes_to_read = min(bytes_to_read, size)
+    if sha not in ('md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'):
+        raise ValueError('Unsupported hash algorithm: {0}'.format(sha))
+    if bytes_to_read is not None:
+        bytes_to_read = operator.index(bytes_to_read)
+        if bytes_to_read < 0:
+            raise ValueError('bytes_to_read must not be negative')
+    digest = getattr(hashlib, sha)()
     step = 1 << 20
 
-    shas = ['md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512']
-    assert sha in shas
-    sha = getattr(hashlib, sha)()  # sha instance
-
+    # Read to EOF even if the file size changes between reads. Relying on
+    # stat() and an assert can spin indefinitely when running Python with -O.
     with open(filename, 'rb') as f:
-        while bytes_to_read > 0:
-            read_bytes = f.read(min(bytes_to_read, step))
-            assert read_bytes  # make sure we actually read bytes
-            bytes_to_read -= len(read_bytes)
-            sha.update(read_bytes)
-    return sha.hexdigest()
+        while bytes_to_read is None or bytes_to_read > 0:
+            size = step if bytes_to_read is None else min(bytes_to_read, step)
+            chunk = f.read(size)
+            if not chunk:
+                break
+            digest.update(chunk)
+            if bytes_to_read is not None:
+                bytes_to_read -= len(chunk)
+    return digest.hexdigest()
 
 # deprecated parts ############################################################
 
