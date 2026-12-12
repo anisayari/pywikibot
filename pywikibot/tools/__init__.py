@@ -11,6 +11,7 @@ import collections
 import gzip
 import hashlib
 import inspect
+import io
 import itertools
 import operator
 import os
@@ -18,6 +19,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -1015,6 +1017,60 @@ class DequeGenerator(IteratorNextMixin, collections.deque):
             raise StopIteration
 
 
+class _SevenZipReader(io.RawIOBase):
+
+    """Stream decompressed bytes, checking the extractor at end of input."""
+
+    mode = 'rb'
+
+    def __init__(self, process, diagnostics):
+        """Own both the output pipe and the temporary diagnostic stream."""
+        super(_SevenZipReader, self).__init__()
+        self._process = process
+        self._diagnostics = diagnostics
+
+    def readable(self):
+        """Report a read-only stream to io.BufferedReader."""
+        return True
+
+    def readinto(self, buffer):
+        """Drain stdout before waiting, so a full pipe cannot stall 7za."""
+        if len(buffer) == 0:
+            return 0
+        data = self._process.stdout.read(len(buffer))
+        if data:
+            buffer[:len(data)] = data
+            return len(data)
+
+        status = self._process.wait()
+        self._diagnostics.seek(0)
+        error = self._diagnostics.read(4096).decode('utf-8', 'replace')
+        if error:
+            raise OSError('Unexpected STDERR output from 7za {0}'
+                          .format(error))
+        if status:
+            raise OSError('7za exited with status {0}'.format(status))
+        return 0
+
+    def close(self):
+        """Reap the extractor even when the caller only wanted a prefix."""
+        if self.closed:
+            return
+        try:
+            self._process.stdout.close()
+            if self._process.poll() is None:
+                try:
+                    self._process.kill()
+                except OSError:
+                    # The child may have exited after the poll.
+                    if self._process.poll() is None:
+                        raise
+            self._process.wait()
+        finally:
+            self._diagnostics.close()
+            super(_SevenZipReader, self).close()
+
+
 def open_archive(filename, mode='rb', use_extension=True):
     """
     Open a file and uncompress it if needed.
@@ -1042,8 +1098,9 @@ def open_archive(filename, mode='rb', use_extension=True):
         to read from it or it tries to determine the compression algorithm (or
         IOError on Python 2).
     @raises OSError: When it's not a 7z archive but the file extension is 7z.
-        It is also raised by bz2 when its content is invalid. gzip does not
-        immediately raise that error but only on reading it.
+        Read to EOF to validate the 7za exit status. Closing a stream early
+        cancels extraction without validating the remainder. Invalid gzip and
+        bzip2 data can also raise errors during reading.
     @return: A file-like object returning the uncompressed data in binary mode.
     @rtype: file-like object
     """
@@ -1082,23 +1139,20 @@ def open_archive(filename, mode='rb', use_extension=True):
         if mode != 'rb':
             raise NotImplementedError('It is not possible to write a 7z file.')
 
+        # Reading stderr first can deadlock on large dumps. Keep diagnostics
+        # separate without buffering the decompressed XML in memory or on disk.
+        diagnostics = tempfile.TemporaryFile()
         try:
             process = subprocess.Popen(['7za', 'e', '-bd', '-so', filename],
                                        stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE,
-                                       bufsize=65535)
-        except OSError:
+                                       stderr=diagnostics, bufsize=0)
+        except BaseException as exc:
+            diagnostics.close()
+            if not isinstance(exc, OSError):
+                raise
             raise ValueError('7za is not installed or cannot '
                              'uncompress "{0}"'.format(filename))
-        else:
-            stderr = process.stderr.read()
-            process.stderr.close()
-            if stderr != b'':
-                process.stdout.close()
-                raise OSError(
-                    'Unexpected STDERR output from 7za {0}'.format(stderr))
-            else:
-                return process.stdout
+        return io.BufferedReader(_SevenZipReader(process, diagnostics))
     else:
         # assume it's an uncompressed file
         return open(filename, mode)
